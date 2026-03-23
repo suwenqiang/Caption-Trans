@@ -17,7 +17,7 @@ jobs:
           fetch-depth: 0
 
       - name: Sync Upstream
-        uses: aormsby/Fork-Sync-With-Upstream-action@v4.0.0   # ✅ 确认最新版本号
+        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4.1   # ✅ 确认最新版本号
         with:
           target_repo_token: ${{ secrets.GITHUB_TOKEN }}
           upstream_sync_repo: cddqssc/Caption-Trans
