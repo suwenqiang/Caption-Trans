@@ -7,13 +7,17 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../../models/whisper_download_source.dart';
+
 class WhisperXRuntimeInfo {
   final String pythonExecutable;
   final String workerScriptPath;
+  final Map<String, String> environment;
 
   const WhisperXRuntimeInfo({
     required this.pythonExecutable,
     required this.workerScriptPath,
+    required this.environment,
   });
 }
 
@@ -95,6 +99,8 @@ class WhisperXRuntime {
   static const String _venvMarkerFile = '.runtime_ready_v3';
   static const String _managedMarkerFile = '.managed_runtime_v1';
   static const String _targetWhisperxVersion = '3.8.2';
+  static const String _targetTorchVersion = '2.8.0';
+  static const String _targetTorchaudioVersion = '2.8.0';
   static const String _torchCpuIndexUrl =
       'https://download.pytorch.org/whl/cpu';
 
@@ -103,25 +109,38 @@ class WhisperXRuntime {
   static final WhisperXRuntime instance = WhisperXRuntime._();
 
   WhisperXRuntimeInfo? _cachedInfo;
-  String? _cachedDependencyProfileId;
+  String? _cachedRuntimeProfileId;
+  WhisperDownloadSource _downloadSourceProfile = WhisperDownloadSource.global;
 
-  Future<String> resolveCurrentDependencyProfileId() async {
+  WhisperDownloadSource get downloadSourceProfile => _downloadSourceProfile;
+
+  set downloadSourceProfile(WhisperDownloadSource value) {
+    if (_downloadSourceProfile == value) {
+      return;
+    }
+    _downloadSourceProfile = value;
+    _cachedInfo = null;
+    _cachedRuntimeProfileId = null;
+  }
+
+  Future<String> resolveCurrentStartupProfileId() async {
     final _WhisperXDependencyProfile profile =
         await _resolveDependencyProfile();
-    return profile.id;
+    return _buildRuntimeProfileId(profile);
   }
 
   Future<WhisperXRuntimeInfo> ensureReady({
     void Function(int percent)? onProgress,
     void Function(int received, int total)? onDownloadProgress,
     void Function(String phase)? onStatus,
+    void Function(String line)? onLog,
   }) async {
     onStatus?.call('checking_runtime');
     final _WhisperXDependencyProfile dependencyProfile =
         await _resolveDependencyProfile();
+    final String runtimeProfileId = _buildRuntimeProfileId(dependencyProfile);
 
-    if (_cachedInfo != null &&
-        _cachedDependencyProfileId == dependencyProfile.id) {
+    if (_cachedInfo != null && _cachedRuntimeProfileId == runtimeProfileId) {
       onProgress?.call(100);
       return _cachedInfo!;
     }
@@ -142,12 +161,15 @@ class WhisperXRuntime {
       onProgress: onProgress,
       onDownloadProgress: onDownloadProgress,
       onStatus: onStatus,
+      onLog: onLog,
     );
+    final Map<String, String> sidecarEnvironment =
+        await _buildSidecarEnvironment(runtimeDir);
 
     onProgress?.call(62);
     final Directory venvDir = Directory(p.join(runtimeDir.path, 'venv'));
     onStatus?.call('creating_environment');
-    await _ensureVenv(venvDir, basePythonExecutable);
+    await _ensureVenv(venvDir, basePythonExecutable, onLog: onLog);
 
     final String venvPythonPath = _resolveVenvPython(venvDir);
     if (!File(venvPythonPath).existsSync()) {
@@ -157,17 +179,21 @@ class WhisperXRuntime {
     onProgress?.call(72);
     final File marker = File(p.join(runtimeDir.path, _venvMarkerFile));
     if (!await _isWhisperxInstalled(venvPythonPath) ||
-        !await _isDependencyMarkerValid(marker, dependencyProfile)) {
+        !await _isDependencyMarkerValid(marker, dependencyProfile) ||
+        !await _isTorchRuntimeCompatible(venvPythonPath, dependencyProfile)) {
       await _installDependencies(
         venvPythonPath,
         dependencyProfile: dependencyProfile,
         onProgress: onProgress,
         onStatus: onStatus,
+        onLog: onLog,
       );
       await marker.writeAsString(
         jsonEncode({
           'runtimeVersion': _runtimeVersion,
           'whisperxVersion': _targetWhisperxVersion,
+          'torchVersion': _targetTorchVersion,
+          'torchaudioVersion': _targetTorchaudioVersion,
           'dependencyProfileId': dependencyProfile.id,
           'prefersCuda': dependencyProfile.prefersCuda,
           'torchIndexUrl': dependencyProfile.torchIndexUrl,
@@ -181,11 +207,16 @@ class WhisperXRuntime {
     final info = WhisperXRuntimeInfo(
       pythonExecutable: venvPythonPath,
       workerScriptPath: workerPath,
+      environment: sidecarEnvironment,
     );
     _cachedInfo = info;
-    _cachedDependencyProfileId = dependencyProfile.id;
+    _cachedRuntimeProfileId = runtimeProfileId;
     onProgress?.call(100);
     return info;
+  }
+
+  String _buildRuntimeProfileId(_WhisperXDependencyProfile dependencyProfile) {
+    return '${_downloadSourceProfile.id}:${dependencyProfile.id}';
   }
 
   Future<String> _ensureWorkerScript(Directory runtimeDir) async {
@@ -210,6 +241,7 @@ class WhisperXRuntime {
     void Function(int percent)? onProgress,
     void Function(int received, int total)? onDownloadProgress,
     void Function(String phase)? onStatus,
+    void Function(String line)? onLog,
   }) async {
     final _ManagedRuntimeSpec? managedSpec = await _loadManagedSpec();
     if (managedSpec != null) {
@@ -219,6 +251,7 @@ class WhisperXRuntime {
         onProgress: onProgress,
         onDownloadProgress: onDownloadProgress,
         onStatus: onStatus,
+        onLog: onLog,
       );
       if (File(managedPython).existsSync()) {
         return managedPython;
@@ -302,6 +335,7 @@ class WhisperXRuntime {
     void Function(int percent)? onProgress,
     void Function(int received, int total)? onDownloadProgress,
     void Function(String phase)? onStatus,
+    void Function(String line)? onLog,
   }) async {
     final Directory managedDir = Directory(
       p.join(runtimeDir.path, 'managed_python_${spec.id}'),
@@ -313,6 +347,7 @@ class WhisperXRuntime {
         File(pythonPath).existsSync() &&
         await _isManagedRuntimeValid(marker, spec)) {
       if (await _canExecutePython(pythonPath)) {
+        onLog?.call('Using cached managed Python runtime: $pythonPath');
         onProgress?.call(55);
         return pythonPath;
       }
@@ -332,9 +367,10 @@ class WhisperXRuntime {
         p.join(tempDir.path, 'runtime.$archiveExt'),
       );
 
-      await _downloadFile(
+      await _downloadManagedRuntime(
         spec.url,
         archiveFile,
+        onLog: onLog,
         onProgress: (received, total) {
           onDownloadProgress?.call(received, total);
           if (total > 0) {
@@ -561,6 +597,9 @@ class WhisperXRuntime {
       return (decoded['runtimeVersion'] as String? ?? '') == _runtimeVersion &&
           (decoded['whisperxVersion'] as String? ?? '') ==
               _targetWhisperxVersion &&
+          (decoded['torchVersion'] as String? ?? '') == _targetTorchVersion &&
+          (decoded['torchaudioVersion'] as String? ?? '') ==
+              _targetTorchaudioVersion &&
           (decoded['dependencyProfileId'] as String? ?? '') ==
               dependencyProfile.id &&
           (decoded['torchIndexUrl'] as String?) ==
@@ -568,6 +607,144 @@ class WhisperXRuntime {
     } catch (_) {
       return false;
     }
+  }
+
+  Future<Map<String, String>> _buildSidecarEnvironment(
+    Directory runtimeDir,
+  ) async {
+    final Directory modelCacheDir = Directory(
+      p.join(runtimeDir.path, 'model_cache'),
+    );
+    final Directory asrModelDir = Directory(p.join(modelCacheDir.path, 'asr'));
+    final Directory alignModelDir = Directory(
+      p.join(modelCacheDir.path, 'align'),
+    );
+    final Directory huggingFaceDir = Directory(
+      p.join(modelCacheDir.path, 'huggingface'),
+    );
+    final Directory huggingFaceHubDir = Directory(
+      p.join(huggingFaceDir.path, 'hub'),
+    );
+    final Directory torchDir = Directory(p.join(modelCacheDir.path, 'torch'));
+    final Directory xdgDir = Directory(p.join(modelCacheDir.path, 'xdg'));
+
+    for (final Directory directory in <Directory>[
+      modelCacheDir,
+      asrModelDir,
+      alignModelDir,
+      huggingFaceDir,
+      huggingFaceHubDir,
+      torchDir,
+      xdgDir,
+    ]) {
+      await directory.create(recursive: true);
+    }
+
+    final Map<String, String> environment = <String, String>{
+      'WHISPERX_ASR_MODEL_DIR': asrModelDir.path,
+      'WHISPERX_ALIGN_MODEL_DIR': alignModelDir.path,
+      'HF_HOME': huggingFaceDir.path,
+      'HF_HUB_CACHE': huggingFaceHubDir.path,
+      'TORCH_HOME': torchDir.path,
+      'XDG_CACHE_HOME': xdgDir.path,
+    };
+
+    final String? huggingFaceEndpoint = switch (_downloadSourceProfile) {
+      WhisperDownloadSource.global => null,
+      WhisperDownloadSource.mainlandChina => 'https://hf-mirror.com',
+    };
+    if (huggingFaceEndpoint != null) {
+      environment['HF_ENDPOINT'] = huggingFaceEndpoint;
+    }
+    return environment;
+  }
+
+  Future<void> _downloadManagedRuntime(
+    Uri officialUrl,
+    File output, {
+    void Function(String line)? onLog,
+    void Function(int received, int total)? onProgress,
+  }) async {
+    final List<Uri> candidates = _buildManagedRuntimeCandidates(officialUrl);
+    final List<String> failures = <String>[];
+
+    for (final Uri candidate in candidates) {
+      if (output.existsSync()) {
+        await output.delete();
+      }
+
+      try {
+        onLog?.call('Downloading managed runtime from $candidate');
+        await _downloadFile(candidate, output, onProgress: onProgress);
+        return;
+      } catch (error) {
+        onLog?.call('Managed runtime download failed from $candidate: $error');
+        failures.add('$candidate -> $error');
+      }
+    }
+
+    throw Exception(
+      'Failed to download managed runtime from all configured sources.\n'
+      '${failures.join('\n')}',
+    );
+  }
+
+  List<Uri> _buildManagedRuntimeCandidates(Uri officialUrl) {
+    if (_downloadSourceProfile != WhisperDownloadSource.mainlandChina) {
+      return <Uri>[officialUrl];
+    }
+
+    final Set<String> seen = <String>{};
+    final List<Uri> urls = <Uri>[];
+    void add(Uri uri) {
+      if (seen.add(uri.toString())) {
+        urls.add(uri);
+      }
+    }
+
+    final List<Uri> mirrors = _githubReleaseMirrorCandidates(officialUrl);
+    for (final Uri mirror in mirrors) {
+      add(mirror);
+    }
+    add(officialUrl);
+    return urls;
+  }
+
+  List<Uri> _githubReleaseMirrorCandidates(Uri officialUrl) {
+    if (officialUrl.host != 'github.com') {
+      return const <Uri>[];
+    }
+
+    final List<String> segments = officialUrl.pathSegments;
+    if (segments.length < 6 ||
+        segments[2] != 'releases' ||
+        segments[3] != 'download') {
+      return const <Uri>[];
+    }
+
+    final String owner = segments[0];
+    final String repo = segments[1];
+    final String tag = segments[4];
+    final List<String> assetSegments = segments.sublist(5);
+
+    Uri buildMirror(String host) {
+      return Uri(
+        scheme: 'https',
+        host: host,
+        pathSegments: <String>[
+          'github-release',
+          owner,
+          repo,
+          tag,
+          ...assetSegments,
+        ],
+      );
+    }
+
+    return <Uri>[
+      buildMirror('mirror.nju.edu.cn'),
+      buildMirror('mirrors.ustc.edu.cn'),
+    ];
   }
 
   Future<void> _downloadFile(
@@ -654,23 +831,19 @@ class WhisperXRuntime {
 
   Future<void> _ensureVenv(
     Directory venvDir,
-    String basePythonExecutable,
-  ) async {
+    String basePythonExecutable, {
+    void Function(String line)? onLog,
+  }) async {
     if (venvDir.existsSync()) {
+      onLog?.call('Using cached Python environment: ${venvDir.path}');
       return;
     }
-
-    final result = await Process.run(basePythonExecutable, [
-      '-m',
-      'venv',
-      venvDir.path,
-    ]);
-    if (result.exitCode != 0) {
-      throw Exception(
-        'Failed to create Python venv.\n'
-        '${result.stdout}\n${result.stderr}',
-      );
-    }
+    await _runOrThrow(
+      basePythonExecutable,
+      ['-m', 'venv', venvDir.path],
+      errorPrefix: 'Failed to create Python venv.',
+      onLog: onLog,
+    );
   }
 
   String _resolveVenvPython(Directory venvDir) {
@@ -699,27 +872,69 @@ class WhisperXRuntime {
     return version == _targetWhisperxVersion;
   }
 
+  Future<bool> _isTorchRuntimeCompatible(
+    String pythonExecutable,
+    _WhisperXDependencyProfile dependencyProfile,
+  ) async {
+    if (!Platform.isWindows || dependencyProfile.torchIndexUrl == null) {
+      return true;
+    }
+
+    final ProcessResult result = await Process.run(pythonExecutable, [
+      '-c',
+      'from importlib import metadata; '
+          'print(metadata.version("torch")); '
+          'print(metadata.version("torchaudio"))',
+    ]);
+    if (result.exitCode != 0) {
+      return false;
+    }
+
+    final List<String> versions = LineSplitter.split(
+      (result.stdout as String).trim(),
+    ).toList();
+    if (versions.length < 2) {
+      return false;
+    }
+
+    return versions[0].startsWith(_targetTorchVersion) &&
+        versions[1].startsWith(_targetTorchaudioVersion);
+  }
+
   Future<void> _installDependencies(
     String pythonExecutable, {
     required _WhisperXDependencyProfile dependencyProfile,
     void Function(int percent)? onProgress,
     void Function(String phase)? onStatus,
+    void Function(String line)? onLog,
   }) async {
     onStatus?.call('installing_dependencies');
     onProgress?.call(78);
-    await _runOrThrow(pythonExecutable, [
-      '-m',
-      'pip',
-      'install',
-      '--upgrade',
-      'pip',
-    ], errorPrefix: 'Failed to upgrade pip for WhisperX runtime.');
-
-    onProgress?.call(84);
+    final Map<String, String> pipEnvironment = _buildPipEnvironment();
+    final List<String> pipIndexArgs = _buildPipIndexArgs();
     await _runOrThrow(
       pythonExecutable,
-      ['-m', 'pip', 'install', 'whisperx==$_targetWhisperxVersion', 'numpy'],
+      ['-m', 'pip', 'install', '--upgrade', 'pip', ...pipIndexArgs],
+      errorPrefix: 'Failed to upgrade pip for WhisperX runtime.',
+      environment: pipEnvironment,
+      onLog: onLog,
+    );
+
+    onProgress?.call(84);
+    onLog?.call('Installing WhisperX and runtime dependencies...');
+    await _runOrThrow(
+      pythonExecutable,
+      [
+        '-m',
+        'pip',
+        'install',
+        ...pipIndexArgs,
+        'whisperx==$_targetWhisperxVersion',
+        'numpy',
+      ],
       errorPrefix: 'Failed to install WhisperX runtime dependencies.',
+      environment: pipEnvironment,
+      onLog: onLog,
     );
 
     if (Platform.isWindows && dependencyProfile.torchIndexUrl != null) {
@@ -731,6 +946,8 @@ class WhisperXRuntime {
       await _installWindowsTorchRuntime(
         pythonExecutable,
         dependencyProfile: dependencyProfile,
+        environment: pipEnvironment,
+        onLog: onLog,
       );
     }
 
@@ -740,6 +957,8 @@ class WhisperXRuntime {
   Future<void> _installWindowsTorchRuntime(
     String pythonExecutable, {
     required _WhisperXDependencyProfile dependencyProfile,
+    required Map<String, String> environment,
+    void Function(String line)? onLog,
   }) async {
     await _runBestEffort(pythonExecutable, [
       '-m',
@@ -749,7 +968,15 @@ class WhisperXRuntime {
       'torch',
       'torchaudio',
       'torchvision',
-    ]);
+    ], environment: environment);
+
+    final String torchIndexUrl = _resolveTorchIndexUrl(
+      dependencyProfile.torchIndexUrl!,
+    );
+    final List<String> torchInstallSourceArgs = _buildTorchInstallSourceArgs(
+      torchIndexUrl,
+    );
+    onLog?.call('Installing PyTorch runtime from $torchIndexUrl');
 
     await _runOrThrow(
       pythonExecutable,
@@ -758,20 +985,64 @@ class WhisperXRuntime {
         'pip',
         'install',
         '--upgrade',
-        'torch',
-        'torchaudio',
-        '--index-url',
-        dependencyProfile.torchIndexUrl!,
+        'torch==$_targetTorchVersion',
+        'torchaudio==$_targetTorchaudioVersion',
+        ...torchInstallSourceArgs,
       ],
       errorPrefix: dependencyProfile.prefersCuda
           ? 'Failed to install CUDA-enabled PyTorch runtime for WhisperX.'
           : 'Failed to install CPU PyTorch runtime for WhisperX.',
+      environment: environment,
+      onLog: onLog,
     );
   }
 
-  Future<void> _runBestEffort(String executable, List<String> args) async {
+  Map<String, String> _buildPipEnvironment() {
+    return <String, String>{
+      'PIP_DISABLE_PIP_VERSION_CHECK': '1',
+      'PIP_PROGRESS_BAR': 'off',
+      'PYTHONUNBUFFERED': '1',
+    };
+  }
+
+  List<String> _buildPipIndexArgs() {
+    return switch (_downloadSourceProfile) {
+      WhisperDownloadSource.global => const <String>[],
+      WhisperDownloadSource.mainlandChina => const <String>[
+        '--index-url',
+        'https://mirrors.ustc.edu.cn/pypi/simple',
+      ],
+    };
+  }
+
+  String _resolveTorchIndexUrl(String indexUrl) {
+    if (_downloadSourceProfile != WhisperDownloadSource.mainlandChina) {
+      return indexUrl;
+    }
+    return indexUrl.replaceFirst(
+      'https://download.pytorch.org/whl',
+      'https://mirrors.aliyun.com/pytorch-wheels',
+    );
+  }
+
+  List<String> _buildTorchInstallSourceArgs(String torchIndexUrl) {
+    if (_downloadSourceProfile != WhisperDownloadSource.mainlandChina) {
+      return <String>['--index-url', torchIndexUrl];
+    }
+
+    // Aliyun mirrors the wheel files, but pip may fail to resolve versions when
+    // treating it as a PEP 503 index. Using find-links works reliably with the
+    // mirrored wheel listing for torch/torchaudio on Windows.
+    return <String>['--no-index', '--find-links', '$torchIndexUrl/'];
+  }
+
+  Future<void> _runBestEffort(
+    String executable,
+    List<String> args, {
+    Map<String, String>? environment,
+  }) async {
     try {
-      await Process.run(executable, args);
+      await Process.run(executable, args, environment: environment);
     } catch (_) {
       return;
     }
@@ -781,15 +1052,52 @@ class WhisperXRuntime {
     String executable,
     List<String> args, {
     required String errorPrefix,
+    Map<String, String>? environment,
+    void Function(String line)? onLog,
   }) async {
-    final result = await Process.run(executable, args);
-    if (result.exitCode == 0) {
+    onLog?.call('Running: $executable ${args.join(' ')}');
+    final Process process = await Process.start(
+      executable,
+      args,
+      environment: environment,
+      runInShell: false,
+    );
+    final StringBuffer stdoutBuffer = StringBuffer();
+    final StringBuffer stderrBuffer = StringBuffer();
+    final Future<void> stdoutDone = _pumpProcessStream(
+      process.stdout,
+      stdoutBuffer,
+      onLog: onLog,
+    );
+    final Future<void> stderrDone = _pumpProcessStream(
+      process.stderr,
+      stderrBuffer,
+      onLog: onLog,
+    );
+    final int exitCode = await process.exitCode;
+    await Future.wait(<Future<void>>[stdoutDone, stderrDone]);
+    if (exitCode == 0) {
       return;
     }
 
     throw Exception(
       '$errorPrefix\nCommand: $executable ${args.join(' ')}\n'
-      'STDOUT:\n${result.stdout}\nSTDERR:\n${result.stderr}',
+      'STDOUT:\n${stdoutBuffer.toString()}\nSTDERR:\n${stderrBuffer.toString()}',
     );
+  }
+
+  Future<void> _pumpProcessStream(
+    Stream<List<int>> stream,
+    StringBuffer output, {
+    void Function(String line)? onLog,
+  }) async {
+    await for (final String line
+        in stream.transform(utf8.decoder).transform(const LineSplitter())) {
+      final String trimmed = line.trimRight();
+      output.writeln(trimmed);
+      if (trimmed.isNotEmpty) {
+        onLog?.call(trimmed);
+      }
+    }
   }
 }

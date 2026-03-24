@@ -2,21 +2,26 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:path/path.dart' as p;
 
 import '../../models/whisper_runtime_info.dart';
+import '../../services/settings_service.dart';
 import '../../services/whisper/whisper_service.dart';
 import 'transcription_event.dart';
 import 'transcription_state.dart';
 
 /// BLoC managing the transcription workflow.
 class TranscriptionBloc extends Bloc<TranscriptionEvent, TranscriptionState> {
+  static const int _maxRecentLogLines = 8;
   static final RegExp _ansiEscapePattern = RegExp(
     r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])',
   );
 
   final WhisperService _whisperService;
 
-  TranscriptionBloc({WhisperService? whisperService})
-    : _whisperService = whisperService ?? WhisperService(),
-      super(const TranscriptionInitial()) {
+  TranscriptionBloc({
+    required SettingsService settingsService,
+    WhisperService? whisperService,
+  }) : _whisperService =
+           whisperService ?? WhisperService(settingsService: settingsService),
+       super(const TranscriptionInitial()) {
     on<SelectVideo>(_onSelectVideo);
     on<StartTranscription>(_onStartTranscription);
     on<ResetTranscription>(_onReset);
@@ -42,29 +47,55 @@ class TranscriptionBloc extends Bloc<TranscriptionEvent, TranscriptionState> {
 
     String wavPath = videoPath;
     WhisperRuntimeInfo? runtimeInfo;
+    RuntimePreparingPhase currentRuntimePhase =
+        RuntimePreparingPhase.checkingRuntime;
+    double? currentRuntimeProgress;
+    List<String> runtimeLogLines = const <String>[];
+    List<String> currentLogLines = const <String>[];
     try {
+      void emitRuntimePreparingState({
+        required RuntimePreparingPhase phase,
+        double? progress,
+        String? logLine,
+      }) {
+        final String? normalized = logLine == null
+            ? null
+            : _normalizeLogLine(logLine);
+        if (normalized != null) {
+          runtimeLogLines = _appendRecentLogLines(runtimeLogLines, normalized);
+        }
+        currentRuntimePhase = phase;
+        currentRuntimeProgress = progress;
+        if (emit.isDone) return;
+        emit(
+          RuntimePreparing(
+            videoPath: videoPath,
+            fileName: fileName,
+            phase: phase,
+            progress: progress,
+            logLines: runtimeLogLines,
+            runtimeInfo: runtimeInfo,
+          ),
+        );
+      }
+
       // 1) Prepare runtime resources.
       // Only the download phase has determinate progress; install/start phases
       // stay in RuntimePreparing with translated status text.
-      emit(
-        RuntimePreparing(
-          videoPath: videoPath,
-          fileName: fileName,
-          phase: RuntimePreparingPhase.checkingRuntime,
-        ),
-      );
+      emitRuntimePreparingState(phase: RuntimePreparingPhase.checkingRuntime);
       await _whisperService.downloadModel(
         event.modelName,
         onPreparationState: (phase, progress) {
-          if (emit.isDone) return;
-          emit(
-            RuntimePreparing(
-              videoPath: videoPath,
-              fileName: fileName,
-              phase: _runtimePreparingPhaseFromCode(phase),
-              progress: progress,
-              runtimeInfo: runtimeInfo,
-            ),
+          emitRuntimePreparingState(
+            phase: _runtimePreparingPhaseFromCode(phase),
+            progress: progress,
+          );
+        },
+        onPreparationLog: (line) {
+          emitRuntimePreparingState(
+            phase: currentRuntimePhase,
+            progress: currentRuntimeProgress,
+            logLine: line,
           );
         },
       );
@@ -98,13 +129,18 @@ class TranscriptionBloc extends Bloc<TranscriptionEvent, TranscriptionState> {
             : _normalizeLogLine(detail);
         final WhisperRuntimeInfo? resolvedRuntimeInfo =
             nextRuntimeInfo ?? runtimeInfo;
+        final List<String> resolvedLogLines = normalized == null
+            ? currentLogLines
+            : _appendRecentLogLines(currentLogLines, normalized);
         if (currentPhase == phase &&
             currentDetail == normalized &&
-            runtimeInfo == resolvedRuntimeInfo) {
+            runtimeInfo == resolvedRuntimeInfo &&
+            _sameLogLines(currentLogLines, resolvedLogLines)) {
           return;
         }
         currentPhase = phase;
         currentDetail = normalized;
+        currentLogLines = resolvedLogLines;
         runtimeInfo = resolvedRuntimeInfo;
         if (emit.isDone) return;
         emit(
@@ -113,6 +149,7 @@ class TranscriptionBloc extends Bloc<TranscriptionEvent, TranscriptionState> {
             fileName: fileName,
             phase: phase,
             statusDetail: normalized,
+            logLines: resolvedLogLines,
             runtimeInfo: runtimeInfo,
           ),
         );
@@ -123,6 +160,7 @@ class TranscriptionBloc extends Bloc<TranscriptionEvent, TranscriptionState> {
           videoPath: videoPath,
           fileName: fileName,
           phase: currentPhase,
+          logLines: currentLogLines,
           runtimeInfo: runtimeInfo,
         ),
       );
@@ -163,6 +201,9 @@ class TranscriptionBloc extends Bloc<TranscriptionEvent, TranscriptionState> {
           videoPath: videoPath,
           fileName: fileName,
           message: e.toString(),
+          logLines: currentLogLines.isNotEmpty
+              ? currentLogLines
+              : runtimeLogLines,
           runtimeInfo: runtimeInfo,
         ),
       );
@@ -179,6 +220,29 @@ class TranscriptionBloc extends Bloc<TranscriptionEvent, TranscriptionState> {
     if (trimmed.isEmpty) return null;
     // WhisperX/PyTorch logs can be very long; keep status concise in UI.
     return trimmed.length > 140 ? '${trimmed.substring(0, 140)}...' : trimmed;
+  }
+
+  List<String> _appendRecentLogLines(List<String> current, String nextLine) {
+    final List<String> next = List<String>.from(current);
+    if (next.isEmpty || next.last != nextLine) {
+      next.add(nextLine);
+    }
+    if (next.length > _maxRecentLogLines) {
+      next.removeRange(0, next.length - _maxRecentLogLines);
+    }
+    return List<String>.unmodifiable(next);
+  }
+
+  bool _sameLogLines(List<String> left, List<String> right) {
+    if (left.length != right.length) {
+      return false;
+    }
+    for (int index = 0; index < left.length; index++) {
+      if (left[index] != right[index]) {
+        return false;
+      }
+    }
+    return true;
   }
 
   RuntimePreparingPhase _runtimePreparingPhaseFromCode(String phase) {
