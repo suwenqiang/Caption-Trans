@@ -18,6 +18,47 @@
 
 请到 [Releases](https://github.com/cddqssc/Caption-Trans/releases) 下载。
 
+## 在 Ubuntu 20.04 构建
+如果你要产出一个可以在 Ubuntu 20.04 上运行的 Linux 版本，建议直接在 Ubuntu 20.04 环境中构建，这样可以避免 `glibc` / `libstdc++` 版本过高导致的运行时兼容问题。
+
+### 1. 安装构建依赖
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  clang cmake git ninja-build pkg-config \
+  libgtk-3-dev liblzma-dev \
+  ffmpeg
+```
+
+如果 `flutter doctor` 提示还缺少 `libstdc++` 对应开发包，请按它提示的版本安装。
+
+### 2. 安装 Flutter 并启用 Linux 桌面
+```bash
+flutter config --enable-linux-desktop
+flutter pub get
+```
+
+### 3. 构建发布版本
+```bash
+flutter build linux --release
+```
+
+构建产物目录：
+
+```bash
+build/linux/x64/release/bundle/
+```
+
+### 4. 目标机器运行依赖
+把整个 `bundle/` 目录一起带走。目标 Ubuntu 20.04 机器至少需要这些系统库：
+
+```bash
+sudo apt-get install -y libgtk-3-0 libblkid1 liblzma5 ffmpeg
+```
+
+### 5. WhisperX 运行时说明
+Linux 版本首次启动转录时，会自动下载托管的 Python 运行时和 WhisperX 依赖，因此首跑需要联网。
+
 ## ⚠️ 如何在 macOS 上正常打开应用
 1. 双击打开应用，由于目前尚未配置 Apple 开发者证书，会被系统拦截。
 2. 进入 Mac 的 **系统设置** > **隐私与安全性**。

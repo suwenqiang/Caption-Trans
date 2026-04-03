@@ -323,10 +323,11 @@ class WhisperXRuntime {
     if (Platform.isWindows) {
       return 'windows-x64';
     }
+    if (Platform.isLinux) {
+      return isArm64 ? 'linux-arm64' : 'linux-x64';
+    }
 
-    throw UnsupportedError(
-      'Managed runtime is unsupported on ${Platform.operatingSystem}',
-    );
+    return Platform.operatingSystem;
   }
 
   Future<String> _ensureManagedRuntime(

@@ -13,6 +13,18 @@
       "archive_type": "tar.gz",
       "python_relative_path": "python/bin/python3"
     },
+    "linux-arm64": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260303/cpython-3.10.20%2B20260303-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+      "sha256": "72375d05ab7e43182adda8d93a48c141e5eea1101277db3a20b9aedc3deba6a2",
+      "archive_type": "tar.gz",
+      "python_relative_path": "python/bin/python3"
+    },
+    "linux-x64": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260303/cpython-3.10.20%2B20260303-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+      "sha256": "19a592cd6a9f82fecd7bcab853550b28b3e1294a1983209cfd40721dd5275e51",
+      "archive_type": "tar.gz",
+      "python_relative_path": "python/bin/python3"
+    },
     "windows-x64": {
       "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260303/cpython-3.10.20%2B20260303-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
       "sha256": "738f9a7f046405947748558acf7c24a087baf7a7cb68bf791d240c8c942ba2a0",

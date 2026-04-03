@@ -2,6 +2,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:path/path.dart' as p;
 
 import '../../models/whisper_runtime_info.dart';
+import '../../services/app_logger.dart';
 import '../../services/settings_service.dart';
 import '../../services/whisper/whisper_service.dart';
 import 'transcription_event.dart';
@@ -29,6 +30,7 @@ class TranscriptionBloc extends Bloc<TranscriptionEvent, TranscriptionState> {
   }
 
   void _onSelectVideo(SelectVideo event, Emitter<TranscriptionState> emit) {
+    AppLogger.instance.info('Selected media: ${event.videoPath}');
     emit(
       VideoSelected(
         videoPath: event.videoPath,
@@ -53,19 +55,35 @@ class TranscriptionBloc extends Bloc<TranscriptionEvent, TranscriptionState> {
     List<String> runtimeLogLines = const <String>[];
     List<String> currentLogLines = const <String>[];
     try {
+      AppLogger.instance.info(
+        'Starting transcription. '
+        'video="$videoPath" model="${event.modelName}" '
+        'language="${event.language ?? 'auto'}"',
+      );
+
       void emitRuntimePreparingState({
         required RuntimePreparingPhase phase,
         double? progress,
         String? logLine,
       }) {
-        final String? normalized = logLine == null
+        final String? sanitized = logLine == null
             ? null
-            : _normalizeLogLine(logLine);
+            : _sanitizeLogLine(logLine);
+        final String? normalized = sanitized == null
+            ? null
+            : _normalizeLogLine(sanitized);
         if (normalized != null) {
           runtimeLogLines = _appendRecentLogLines(runtimeLogLines, normalized);
         }
         currentRuntimePhase = phase;
         currentRuntimeProgress = progress;
+        if (sanitized != null) {
+          AppLogger.instance.info('[runtime:${phase.name}] $sanitized');
+        } else if (progress != null) {
+          AppLogger.instance.info(
+            '[runtime:${phase.name}] progress ${(progress * 100).toStringAsFixed(1)}%',
+          );
+        }
         if (emit.isDone) return;
         emit(
           RuntimePreparing(
@@ -124,9 +142,12 @@ class TranscriptionBloc extends Bloc<TranscriptionEvent, TranscriptionState> {
         String? detail,
         WhisperRuntimeInfo? nextRuntimeInfo,
       }) {
-        final String? normalized = detail == null
+        final String? sanitized = detail == null
             ? null
-            : _normalizeLogLine(detail);
+            : _sanitizeLogLine(detail);
+        final String? normalized = sanitized == null
+            ? null
+            : _normalizeLogLine(sanitized);
         final WhisperRuntimeInfo? resolvedRuntimeInfo =
             nextRuntimeInfo ?? runtimeInfo;
         final List<String> resolvedLogLines = normalized == null
@@ -142,6 +163,11 @@ class TranscriptionBloc extends Bloc<TranscriptionEvent, TranscriptionState> {
         currentDetail = normalized;
         currentLogLines = resolvedLogLines;
         runtimeInfo = resolvedRuntimeInfo;
+        if (sanitized != null) {
+          AppLogger.instance.info('[transcribe:${phase.name}] $sanitized');
+        } else {
+          AppLogger.instance.info('[transcribe:${phase.name}] status updated');
+        }
         if (emit.isDone) return;
         emit(
           Transcribing(
@@ -179,11 +205,13 @@ class TranscriptionBloc extends Bloc<TranscriptionEvent, TranscriptionState> {
           emitTranscribingState(phase: phase, detail: detail);
         },
         onLog: (line) {
-          final String? normalized = _normalizeLogLine(line);
+          final String? sanitized = _sanitizeLogLine(line);
+          if (sanitized == null) return;
+          final String? normalized = _normalizeLogLine(sanitized);
           if (normalized == null) return;
           final TranscribingPhase phase =
               _phaseFromLogLine(normalized) ?? currentPhase;
-          emitTranscribingState(phase: phase, detail: normalized);
+          emitTranscribingState(phase: phase, detail: sanitized);
         },
       );
 
@@ -195,7 +223,13 @@ class TranscriptionBloc extends Bloc<TranscriptionEvent, TranscriptionState> {
           runtimeInfo: runtimeInfo,
         ),
       );
-    } catch (e) {
+      AppLogger.instance.info('Transcription finished successfully: $videoPath');
+    } catch (e, stackTrace) {
+      AppLogger.instance.error(
+        'Transcription failed for $videoPath.',
+        error: e,
+        stackTrace: stackTrace,
+      );
       emit(
         TranscriptionError(
           videoPath: videoPath,
@@ -212,12 +246,18 @@ class TranscriptionBloc extends Bloc<TranscriptionEvent, TranscriptionState> {
         wavPath,
         originalMediaPath: videoPath,
       );
+      AppLogger.instance.info('Transcription cleanup completed for $videoPath');
     }
   }
 
-  String? _normalizeLogLine(String line) {
+  String? _sanitizeLogLine(String line) {
     final String trimmed = line.replaceAll(_ansiEscapePattern, '').trim();
-    if (trimmed.isEmpty) return null;
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  String? _normalizeLogLine(String line) {
+    final String? trimmed = _sanitizeLogLine(line);
+    if (trimmed == null) return null;
     // WhisperX/PyTorch logs can be very long; keep status concise in UI.
     return trimmed.length > 140 ? '${trimmed.substring(0, 140)}...' : trimmed;
   }

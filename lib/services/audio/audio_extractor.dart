@@ -23,7 +23,7 @@ class AudioExtractor {
       await outputFile.delete();
     }
 
-    if (Platform.isMacOS) {
+    if (Platform.isMacOS || Platform.isLinux) {
       await _extractWithProcess(videoPath, outputPath);
     } else if (Platform.isWindows) {
       await _extractWithBundledFfmpeg(videoPath, outputPath);
@@ -41,7 +41,7 @@ class AudioExtractor {
     return outputPath;
   }
 
-  /// Extract using system ffmpeg (macOS).
+  /// Extract using system ffmpeg (macOS/Linux).
   Future<void> _extractWithProcess(String videoPath, String outputPath) async {
     final result = await Process.run('ffmpeg', [
       '-i',

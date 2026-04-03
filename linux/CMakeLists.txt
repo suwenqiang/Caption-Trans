@@ -13,9 +13,6 @@ set(APPLICATION_ID "com.example.caption_trans")
 # versions of CMake.
 cmake_policy(SET CMP0063 NEW)
 
-# Load bundled libraries from the lib/ directory relative to the binary.
-set(CMAKE_INSTALL_RPATH "$ORIGIN/lib")
-
 # Root filesystem for cross-building.
 if(FLUTTER_TARGET_PLATFORM_SYSROOT)
   set(CMAKE_SYSROOT ${FLUTTER_TARGET_PLATFORM_SYSROOT})
@@ -53,6 +50,11 @@ add_subdirectory(${FLUTTER_MANAGED_DIR})
 # System-level dependencies.
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK REQUIRED IMPORTED_TARGET gtk+-3.0)
+find_library(VDPAU_LIBRARY NAMES vdpau libvdpau.so.1)
+if(VDPAU_LIBRARY)
+  get_filename_component(VDPAU_LIBRARY_REALPATH "${VDPAU_LIBRARY}" REALPATH)
+  get_filename_component(VDPAU_LIBRARY_SONAME "${VDPAU_LIBRARY}" NAME)
+endif()
 
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")
@@ -67,12 +69,25 @@ add_dependencies(${BINARY_NAME} flutter_assemble)
 set_target_properties(${BINARY_NAME}
   PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/intermediates_do_not_run"
+  INSTALL_RPATH "$ORIGIN/lib"
 )
 
 
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
 include(flutter/generated_plugins.cmake)
+
+# Plugin shared libraries live in bundle/lib and may depend on sibling shared
+# objects such as libffmpegkit.so. They must resolve dependencies relative to
+# their own location after the bundle is moved to another machine.
+foreach(plugin ${FLUTTER_PLUGIN_LIST})
+  set_target_properties(${plugin}_plugin
+    PROPERTIES
+    BUILD_RPATH "$ORIGIN"
+    BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "$ORIGIN"
+  )
+endforeach(plugin)
 
 
 # === Installation ===
@@ -106,6 +121,15 @@ foreach(bundled_library ${PLUGIN_BUNDLED_LIBRARIES})
     COMPONENT Runtime)
 endforeach(bundled_library)
 
+if(VDPAU_LIBRARY_REALPATH)
+  # Copy the real runtime library into the bundle instead of preserving the
+  # linker symlink, which can become dangling after installation.
+  install(FILES "${VDPAU_LIBRARY_REALPATH}"
+    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    RENAME "${VDPAU_LIBRARY_SONAME}"
+    COMPONENT Runtime)
+endif()
+
 # Copy the native assets provided by the build.dart from all packages.
 set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/linux/")
 install(DIRECTORY "${NATIVE_ASSETS_DIR}"
@@ -126,3 +150,22 @@ if(NOT CMAKE_BUILD_TYPE MATCHES "Debug")
   install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     COMPONENT Runtime)
 endif()
+
+install(CODE "
+  set(ffmpegkit_lib \"\${CMAKE_INSTALL_PREFIX}/lib/libffmpegkit.so\")
+  if(EXISTS \"\${ffmpegkit_lib}\")
+    file(RPATH_CHANGE
+      FILE \"\${ffmpegkit_lib}\"
+      OLD_RPATH \"/home/vscode/ffmpeg-kit-builders/prebuilt/linux-x86_64/libraries/lib\"
+      NEW_RPATH \"\$ORIGIN\")
+  endif()
+  if(EXISTS \"\${CMAKE_INSTALL_PREFIX}\")
+    execute_process(
+      COMMAND chmod -R u=rwX,go=rX \"\${CMAKE_INSTALL_PREFIX}\"
+      RESULT_VARIABLE chmod_result
+    )
+    if(NOT chmod_result EQUAL 0)
+      message(WARNING \"Failed to normalize bundle permissions: \${chmod_result}\")
+    endif()
+  endif()
+  " COMPONENT Runtime)

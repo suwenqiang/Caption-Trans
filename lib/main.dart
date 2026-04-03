@@ -1,19 +1,88 @@
+import 'dart:async';
+import 'dart:ui';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
+
 import 'blocs/transcription/transcription_bloc.dart';
-import 'blocs/translation/translation_bloc.dart';
-import 'blocs/project/project_bloc.dart';
 import 'blocs/project/project_event.dart';
+import 'blocs/project/project_bloc.dart';
+import 'blocs/translation/translation_bloc.dart';
 import 'package:caption_trans/l10n/app_localizations.dart';
 import 'services/settings_service.dart';
+import 'services/app_logger.dart';
 import 'ui/home_page.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  final settingsService = await SettingsService.init();
+  await AppLogger.instance.initialize();
+  _installLoggingHooks();
+  late final SettingsService settingsService;
+  try {
+    settingsService = await SettingsService.init();
+  } catch (error, stackTrace) {
+    AppLogger.instance.error(
+      'Failed to initialize settings service.',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    rethrow;
+  }
 
-  runApp(CaptionTransApp(settingsService: settingsService));
+  runZonedGuarded(
+    () {
+      AppLogger.instance.info('Starting Caption Trans.');
+      runApp(CaptionTransApp(settingsService: settingsService));
+    },
+    (Object error, StackTrace stackTrace) {
+      AppLogger.instance.error(
+        'Unhandled zone error.',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    },
+    zoneSpecification: ZoneSpecification(
+      print: (self, parent, zone, line) {
+        AppLogger.instance.debug('[print] $line');
+        parent.print(zone, line);
+      },
+    ),
+  );
+}
+
+void _installLoggingHooks() {
+  final DebugPrintCallback previousDebugPrint = debugPrint;
+  debugPrint = (String? message, {int? wrapWidth}) {
+    if (message != null && message.trim().isNotEmpty) {
+      AppLogger.instance.debug(message);
+    }
+    previousDebugPrint(message, wrapWidth: wrapWidth);
+  };
+
+  final FlutterExceptionHandler? previousFlutterErrorHandler =
+      FlutterError.onError;
+  FlutterError.onError = (FlutterErrorDetails details) {
+    AppLogger.instance.error(
+      'Flutter framework error: ${details.exceptionAsString()}',
+      stackTrace: details.stack,
+    );
+    if (previousFlutterErrorHandler != null) {
+      previousFlutterErrorHandler(details);
+    } else {
+      FlutterError.presentError(details);
+    }
+  };
+
+  PlatformDispatcher.instance.onError = (Object error, StackTrace stackTrace) {
+    AppLogger.instance.error(
+      'Unhandled platform error.',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    return false;
+  };
 }
 
 class CaptionTransApp extends StatefulWidget {
